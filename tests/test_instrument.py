@@ -172,9 +172,9 @@ class TestMockPlugs(unittest.TestCase):
         plug, rec = self._run("shelly2", lambda h: M.ShellyMeter(h), seconds=1.0, poll_hz=2.0)
         self.assertIn("DURATION_TOO_SHORT_FOR_POLL_RATE", codes(rec))
 
-    def test_long_enough_or_fast_poll_no_alias_warning(self):
+    def test_fast_poll_cannot_suppress_alias_warning(self):
         plug, rec = self._run("shelly2", lambda h: M.ShellyMeter(h), seconds=1.0, poll_hz=10.0)
-        self.assertNotIn("DURATION_TOO_SHORT_FOR_POLL_RATE", codes(rec))
+        self.assertIn("DURATION_TOO_SHORT_FOR_POLL_RATE", codes(rec))
 
     def test_unreachable_meter_raises_not_fabricates(self):
         with self.assertRaises(M.MeterError):

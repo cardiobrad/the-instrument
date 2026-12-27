@@ -4,11 +4,11 @@ Written from the attacker's side: how could a joule number from this tool be wro
 
 ## 1. Smart-plug aliasing (1 Hz updates)
 Most smart plugs refresh power about once per second, and some average over that second. Polling faster than the plug updates just repeats the same value. A run shorter than ~10 s may catch one or two updates, or none at the right moment, so the integral can be badly off.
-**v0.1:** warns `DURATION_TOO_SHORT_FOR_POLL_RATE` when a wall-plug run is under 10 s at ≤ 2 Hz polling. Records requested and achieved poll rates.
+**v0.1:** warns `DURATION_TOO_SHORT_FOR_POLL_RATE` when a wall-plug run is under 10 s at any polling rate or covers fewer than ten nominal polling intervals. Records requested and achieved poll rates.
 **Still on you:** make workloads last 60 s or more by repeating them.
 
 ## 2. Wall vs subsystem
-RAPL counts the CPU package (sometimes DRAM). nvidia-smi counts the GPU board. Neither includes the PSU's losses, motherboard, fans, storage, or the other chip. A GPU-only "joules per token" can look several times better than the wall.
+This RAPL driver counts named package domains only. nvidia-smi counts the GPU board. Neither includes the PSU's losses, motherboard, fans, storage, or the other chip. A GPU-only "joules per token" can look several times better than the wall.
 **v0.1:** Tier 3 is labelled `NOT_WALL_POWER — CPU PACKAGE ONLY` / `GPU BOARD ONLY`, and every such run carries `SUBSYSTEM_ONLY_NOT_WALL`. Receipts store the tier, so a comparison script can refuse to mix tiers.
 **Still on you:** never put Tier 3 and Tier 1 numbers in the same table without saying so.
 
@@ -18,7 +18,7 @@ A PSU is least efficient at very low load and its efficiency changes with load. 
 
 ## 4. Idle-baseline gaming
 Net joules = gross − idle × time. Inflate the idle baseline (leave a download, a compile, a browser video or a model loading running during the baseline) and net joules shrink, even going negative.
-**v0.1:** warns `NET_NEGATIVE`; warns `SETTLE_ABOVE_BASELINE` if power after the run stays above the idle baseline; warns `BASELINE_TOO_SHORT` under 2 s. Gross joules are always shown, so a gamed net cannot hide the total.
+**v0.1:** warns `NET_NEGATIVE`; warns `SETTLE_ABOVE_BASELINE` if power after the run stays above the idle baseline; warns `BASELINE_TOO_SHORT` under 2 s. Gross joules are shown when measurable, so a gamed net cannot hide the total.
 **Still on you:** close background work, and use a longer baseline (10–30 s).
 
 ## 5. Cache and warm-up cheats
@@ -33,10 +33,10 @@ A system can be fast and cheap by producing wrong answers.
 
 ## 7. Manual meter resolution and window
 A hand-read register has limited resolution (often 0.001 kWh = 3.6 kJ, or 0.001 Wh on USB meters). Short runs can be smaller than one count. The register also keeps counting between your readings, including time before and after the workload.
-**v0.1:** warns `MANUAL_READING_NEAR_RESOLUTION` and `MANUAL_WINDOW_INCLUDES_BASELINE_AND_SETTLE`; tags DC inline meters as not AC wall.
+**v0.1:** warns `MANUAL_READING_NEAR_RESOLUTION` when the display step is known, and `MANUAL_WINDOW_APPROXIMATE`; tags DC inline meters as not AC wall.
 
 ## 8. Receipt integrity
-The SHA-256 covers the canonical JSON of the receipt, so any edit is detected by `verify-receipt`.
+The SHA-256 covers canonical JSON excluding the integrity block. Formatting changes and edits to notes in that block are outside the check.
 **Limit:** it is not a signature. Anyone can edit a receipt and recompute the hash. Publish the hash (for example in a post or message) to make later edits detectable by others.
 
 ## 9. Laptop battery and charging
@@ -53,4 +53,4 @@ Other processes, thermal throttling and CPU boost change both time and power. A 
 - This is software timing on a CPU. It says nothing about analogue hardware energy.
 
 ## 12. Meter failures
-If a plug cannot be reached or returns unexpected JSON, the run stops with exit code 3 and records nothing, rather than falling back to a guess.
+A failed meter read returns exit 3. An active or settle failure produces a diagnostic receipt with null energy. A startup failure may leave no receipt.

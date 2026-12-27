@@ -23,11 +23,11 @@ import sys
 import threading
 import time
 
-from meters import MeterError
+from meters import MeterError, reading
 
 VERSION = "0.1"
 SHORT_RUN_S = 10.0
-SLOW_POLL_HZ = 2.0
+
 
 
 # ---------------------------------------------------------------- integration
@@ -85,7 +85,9 @@ def energy_counter_delta(samples, t_start, t_end, wrap_j=None):
     prev = samples[0][1]
     for t, e in samples:
         if e < prev - 1e-9:
-            offset += wrap_j if wrap_j else prev
+            if not wrap_j or wrap_j <= 0:
+                raise MeterError("counter decreased without a known rollover range")
+            offset += wrap_j
         fixed.append((t, e + offset))
         prev = e
     return _interp(fixed, t_end) - _interp(fixed, t_start)
@@ -103,30 +105,38 @@ class Sampler(threading.Thread):
         self.samples = []
         self.errors = []
         self.phase = "baseline"
-        self._stop = threading.Event()
+        self._stop_event = threading.Event()
+        self.raw_counters = {}
+
+    def sample(self):
+        phase = self.phase
+        t = time.monotonic()
+        try:
+            if self.meter.kind == "energy":
+                v = reading(self.meter.read_energy_j())
+                if hasattr(self.meter, "raw_uj"):
+                    self.raw_counters[t] = dict(self.meter.raw_uj)
+            else:
+                v = reading(self.meter.read_power_w())
+            self.samples.append((t, v, phase))
+        except Exception as exc:
+            # A driver failure must never silently kill the sampler or expose its URL.
+            self.errors.append({"phase": phase, "error": type(exc).__name__,
+                                "sample_index": len(self.samples)})
+            self._stop_event.set()
 
     def run(self):
-        nxt = time.monotonic()
-        while not self._stop.is_set():
+        while not self._stop_event.is_set():
             t = time.monotonic()
-            try:
-                if self.meter.kind == "energy":
-                    v = self.meter.read_energy_j()
-                else:
-                    v = self.meter.read_power_w()
-                self.samples.append((t, float(v), self.phase))
-            except (MeterError, OSError, ValueError) as exc:
-                self.errors.append({"t_monotonic": t, "phase": self.phase, "error": str(exc)})
-            nxt += self.period
-            delay = nxt - time.monotonic()
-            if delay < 0:  # meter slower than the requested rate; do not spiral
-                nxt = time.monotonic()
-                delay = 0.0
-            self._stop.wait(delay)
+            self.sample()
+            self._stop_event.wait(max(0, self.period - (time.monotonic() - t)))
 
     def stop(self):
-        self._stop.set()
+        self._stop_event.set()
         self.join(timeout=10)
+        if self.is_alive():
+            raise MeterError("sampler did not terminate")
+
 
 
 # ---------------------------------------------------------------- verification
@@ -142,14 +152,12 @@ def run_verifier(verify_cmd, cwd=None, env_extra=None, timeout=None):
     t0 = time.monotonic()
     try:
         proc = subprocess.run(verify_cmd, shell=True, cwd=cwd, env=env, timeout=timeout,
-                              capture_output=True, text=True)
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         code = proc.returncode
-        tail = (proc.stdout + proc.stderr)[-2000:]
     except subprocess.TimeoutExpired:
-        code, tail = None, "verifier timed out"
+        code = None
     return {"provided": True, "passed": code == 0, "exit_code": code,
-            "command": verify_cmd, "seconds": round(time.monotonic() - t0, 6),
-            "output_tail": tail}
+            "seconds": round(time.monotonic() - t0, 6)}
 
 
 # ---------------------------------------------------------------- receipts
@@ -225,7 +233,6 @@ def system_metadata():
         "cpu_count": os.cpu_count(),
         "python": sys.version.split()[0],
         "python_implementation": platform.python_implementation(),
-        "hostname_sha256_12": hashlib.sha256(platform.node().encode()).hexdigest()[:12],
     }
     try:
         import numpy
@@ -256,9 +263,20 @@ def measure(meter, workload, *, baseline_s=3.0, settle_s=2.0, poll_hz=None,
     Returns a sealed-later receipt dict (call write_receipt to seal and save).
     """
     warnings = []
-    poll_hz = float(poll_hz or meter.default_poll_hz or 2.0)
+    poll_hz = reading(meter.default_poll_hz if poll_hz is None else poll_hz)
+    if not 0 < poll_hz <= 10000 or 1 / poll_hz > threading.TIMEOUT_MAX:
+        raise MeterError("invalid polling frequency")
+    baseline_s, settle_s = reading(baseline_s), reading(settle_s)
+    if max(baseline_s, settle_s) > threading.TIMEOUT_MAX:
+        raise MeterError("invalid measurement window")
+    if idle_w is not None:
+        idle_w = reading(idle_w)
+    if tasks_offered <= 0:
+        raise ValueError("tasks_offered must be positive")
+    active_offset = None
     started_utc = _utc_now()
     samples_record = []
+    raw = []
     meter_errors = []
     baseline_w = None
     gross = None
@@ -270,24 +288,35 @@ def measure(meter, workload, *, baseline_s=3.0, settle_s=2.0, poll_hz=None,
     try:
         if meter.kind in ("power", "energy"):
             sampler = Sampler(meter, poll_hz)
-            sampler.start()
             tb0 = time.monotonic()
-            time.sleep(max(0.0, baseline_s))
-            tb1 = time.monotonic()
-            sampler.phase = "active"
-            ta0 = time.monotonic()
+            sampler.sample()
+            if sampler.errors:
+                raise MeterError("initial sample failed")
+            sampler.start()
             try:
-                result = workload()
-            except Exception as exc:  # a crashing workload is a failed workload, still receipted
-                result = {"exit_code": 1, "error": f"{type(exc).__name__}: {exc}"}
-            ta1 = time.monotonic()
-            sampler.phase = "settle"
-            time.sleep(max(0.0, settle_s))
-            ts1 = time.monotonic()
-            sampler.stop()
+                time.sleep(baseline_s)
+                if sampler.errors:
+                    raise MeterError("baseline sampling failed")
+                tb1 = time.monotonic()
+                sampler.phase = "active"
+                ta0 = time.monotonic()
+                active_offset = ta0 - tb0
+                try:
+                    result = workload()
+                except Exception as exc:
+                    result = {"exit_code": 1, "error_type": type(exc).__name__}
+                ta1 = time.monotonic()
+                sampler.phase = "settle"
+                time.sleep(settle_s)
+                ts1 = time.monotonic()
+            finally:
+                sampler.stop()
+            if not sampler.errors:
+                sampler.sample()  # bracket the active window even with zero settle time
             meter_errors = sampler.errors
             raw = sorted(sampler.samples, key=lambda s: s[0])
             samples_record = [{"t_s": round(t - tb0, 6), "value": v, "phase": ph,
+                               **({"package_uj": sampler.raw_counters[t]} if t in sampler.raw_counters else {}),
                                "unit": "J_cumulative" if meter.kind == "energy" else "W"}
                               for t, v, ph in raw]
             if meter_errors:
@@ -300,38 +329,40 @@ def measure(meter, workload, *, baseline_s=3.0, settle_s=2.0, poll_hz=None,
             if len(raw) >= 2:
                 span = raw[-1][0] - raw[0][0]
                 achieved_hz = (len(raw) - 1) / span if span > 0 else None
-            if meter.kind == "power":
+            if not meter_errors and meter.kind == "power" and not any(ta0 <= t <= ta1 for t, _ in pts):
+                meter_errors.append({"phase": "active", "error": "NO_ACTIVE_POWER_SAMPLE"})
+                warnings.append({"code": "TOO_FEW_SAMPLES", "detail": "No power reading during workload"})
+            if meter_errors:
+                warnings.append({"code": "INVALID_MEASUREMENT", "detail": "Incomplete sampling. Energy and scores withheld."})
+            elif meter.kind == "power":
                 if base_pts and baseline_s > 0:
                     baseline_w = (integrate_window(base_pts, tb0, tb1) / (tb1 - tb0)
                                   if len(base_pts) >= 2 else base_pts[0][1])
-                if len(settle_pts) >= 2 and ts1 > ta1:
+                if settle_s > 0 and len(settle_pts) >= 2 and ts1 > ta1:
                     settle_mean_w = integrate_window(settle_pts, ta1, ts1) / (ts1 - ta1)
                 if len(pts) >= 2:
                     gross = integrate_window(pts, ta0, ta1)
             else:
                 wrap = meter.wrap_j() if hasattr(meter, "wrap_j") else None
-                if len(base_pts) >= 2 and tb1 > tb0:
+                if baseline_s > 0 and len(base_pts) >= 2 and tb1 > tb0:
                     baseline_w = energy_counter_delta(pts, tb0, tb1, wrap) / (tb1 - tb0)
-                if len(settle_pts) >= 2 and ts1 > ta1:
+                if settle_s > 0 and len(settle_pts) >= 2 and ts1 > ta1:
                     settle_mean_w = energy_counter_delta(pts, ta1, ts1, wrap) / (ts1 - ta1)
                 if len(pts) >= 2:
                     gross = energy_counter_delta(pts, ta0, ta1, wrap)
-            if gross is None:
-                warnings.append({"code": "TOO_FEW_SAMPLES",
-                                 "detail": "fewer than 2 meter samples; joules not computed"})
+            if gross is None and not meter_errors:
+                raise MeterError("insufficient samples")
             if gross is not None and baseline_w is not None:
                 net = gross - baseline_w * duration
         elif meter.kind == "manual":
-            if baseline_s > 0:
-                time.sleep(baseline_s)
+            meter.before(label)
             ta0 = time.monotonic()
             try:
                 result = workload()
             except Exception as exc:
-                result = {"exit_code": 1, "error": f"{type(exc).__name__}: {exc}"}
+                result = {"exit_code": 1, "error_type": type(exc).__name__}
             ta1 = time.monotonic()
-            if settle_s > 0:
-                time.sleep(settle_s)
+            meter.after(label)
             duration = ta1 - ta0
             gross = meter.gross_joules()
             if idle_w is not None:
@@ -340,11 +371,16 @@ def measure(meter, workload, *, baseline_s=3.0, settle_s=2.0, poll_hz=None,
             else:
                 warnings.append({"code": "NO_IDLE_BASELINE_FOR_MANUAL",
                                  "detail": "net joules need an idle reading: pass --idle-w measured separately at idle"})
-            if gross < meter.resolution_j() * 10:
+            step = meter.resolution_j()
+            if step is None:
+                warnings.append({"code": "UNKNOWN_DISPLAY_STEP", "detail": "Supply --manual-resolution in display units"})
+            elif gross < step * 10:
                 warnings.append({"code": "MANUAL_READING_NEAR_RESOLUTION",
-                                 "detail": "energy difference is under 10 display counts (assuming 0.001 resolution); rounding error may dominate"})
-            warnings.append({"code": "MANUAL_WINDOW_INCLUDES_BASELINE_AND_SETTLE",
-                             "detail": "a hand-read register covers whatever happened between your two readings; read it immediately before and after the workload, or accept that baseline/settle seconds are included"})
+                                 "detail": "Energy difference under ten display counts"})
+            if meter.preset:
+                warnings.append({"code": "MANUAL_PRESET_PAIR", "detail": "Supplied readings cannot be tied to this invocation."})
+            warnings.append({"code": "MANUAL_WINDOW_APPROXIMATE",
+                             "detail": "Human reading delay is included. Net subtracts idle for workload duration only."})
         else:
             ta0 = time.monotonic()
             try:
@@ -367,6 +403,7 @@ def measure(meter, workload, *, baseline_s=3.0, settle_s=2.0, poll_hz=None,
     else:
         ver = run_verifier(verify_cmd, cwd=cwd, timeout=verifier_timeout)
     if not ver.get("provided"):
+        ver["passed"] = False
         warnings.append({"code": "NO_VERIFIER_PROVIDED",
                          "detail": "No verifier was given, so the work cannot count as verified. verified_tasks = 0."})
     if not workload_ok:
@@ -383,9 +420,9 @@ def measure(meter, workload, *, baseline_s=3.0, settle_s=2.0, poll_hz=None,
         warnings.append({"code": "DC_INPUT_NOT_AC_WALL",
                          "detail": "Manual DC meter reads device input power after the charger/PSU losses; not AC wall power."})
     rate = achieved_hz or poll_hz
-    if meter.is_wall_plug and duration < SHORT_RUN_S and rate <= SLOW_POLL_HZ + 1e-9:
+    if meter.is_wall_plug and (duration < SHORT_RUN_S or duration * min(rate, poll_hz) < 10):
         warnings.append({"code": "DURATION_TOO_SHORT_FOR_POLL_RATE",
-                         "detail": f"wall-plug run lasted {duration:.2f} s at ~{rate:.2f} Hz polling. Smart plugs update about once a second, so short runs are aliased. Make the workload last at least 10-60 s (repeat it)."})
+                         "detail": f"wall-plug run lasted {duration:.2f} s at ~{rate:.2f} Hz polling. Polling cannot establish plug refresh rate. Short runs risk aliasing. Aim for 60 s and at least ten samples."})
     if meter.kind in ("power", "energy") and baseline_s < 2.0:
         warnings.append({"code": "BASELINE_TOO_SHORT",
                          "detail": f"baseline window {baseline_s} s is under 2 s; idle estimate is noisy"})
@@ -403,30 +440,39 @@ def measure(meter, workload, *, baseline_s=3.0, settle_s=2.0, poll_hz=None,
         warnings.append({"code": "VERIFICATION_FAILED_NO_JOULE_SCORE",
                          "detail": "verification did not pass, so joules per verified task is null"})
 
+    # Keep commands, arbitrary process output, host addresses and exceptions out of receipts.
+    def public_fields(fields):
+        return {k: v for k, v in fields.items() if k not in ("command", "output_tail", "error", "host")}
     receipt = {
         "instrument_version": VERSION,
         "label": label,
         "started_utc": started_utc,
         "finished_utc": _utc_now(),
-        "meter": meter.describe(),
+        "meter": public_fields(meter.describe()),
         "protocol": {
-            "baseline_s": baseline_s if meter.kind != "none" else 0.0,
-            "settle_s": settle_s if meter.kind != "none" else 0.0,
+            "baseline_s": baseline_s if meter.kind in ("energy", "power") else 0.0,
+            "settle_s": settle_s if meter.kind in ("energy", "power") else 0.0,
+            "active_start_s": _r(active_offset),
+            "power_refresh_hz": None,
+            "energy_uncertainty_j": None,
+            "manual_rounding_bound_j": meter.resolution_j() if meter.kind == "manual" else None,
+            "max_sample_gap_s": _r(max((b[0]-a[0] for a, b in zip(raw, raw[1:])), default=None)),
+            "uncertainty_status": "No calibrated error model. Polling frequency is not sensor refresh.",
             "poll_hz_requested": poll_hz if meter.kind in ("power", "energy") else None,
             "poll_hz_achieved": round(achieved_hz, 4) if achieved_hz else None,
             "integration": ("trapezoidal, boundaries linearly interpolated" if meter.kind == "power" else
                              "cumulative energy counter difference, boundaries interpolated" if meter.kind == "energy" else
                              "manual register difference" if meter.kind == "manual" else "none"),
         },
-        "workload": dict(result),
-        "verification": ver,
+        "workload": public_fields(result),
+        "verification": public_fields(ver),
         "results": {
             "duration_s": round(duration, 6),
             "baseline_power_w": _r(baseline_w),
             "settle_power_w": _r(settle_mean_w),
             "gross_joules": _r(gross),
             "net_joules": _r(net),
-            "average_power_w": _r(gross / duration if gross is not None and duration > 0 else None),
+            "average_power_w": _r(gross / duration if meter.kind != "manual" and gross is not None and duration > 0 else None),
             "tasks_offered": int(tasks_offered),
             "verified_tasks": verified,
             "joules_per_verified_task": _r(jpvt_gross),
@@ -444,11 +490,12 @@ def measure(meter, workload, *, baseline_s=3.0, settle_s=2.0, poll_hz=None,
     return receipt
 
 
-def run_command_workload(command, cwd=None, timeout=None):
+def run_command_workload(command, cwd=None, timeout=None, json_mode=False):
     def _w():
         t0 = time.monotonic()
         try:
-            proc = subprocess.run(command, shell=True, cwd=cwd, timeout=timeout)
+            proc = subprocess.run(command, shell=True, cwd=cwd, timeout=timeout,
+                                  stdout=sys.stderr if json_mode else None)
             code = proc.returncode
         except subprocess.TimeoutExpired:
             code = -9

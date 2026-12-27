@@ -34,17 +34,10 @@ def build_meter(args):
     if name == "tasmota":
         return M.TasmotaMeter(args.meter_host, user=args.meter_user, password=args.meter_pass)
     if name == "manual_wh":
-        start, end = args.manual_start, args.manual_end
-        if start is None or end is None:
-            if sys.stdin.isatty():
-                print(f"Manual meter: type the energy register readings ({args.manual_unit}).")
-                if start is None:
-                    start = float(input("  reading BEFORE the run: ").strip())
-                if end is None:
-                    end = float(input("  reading AFTER the run:  ").strip())
-            else:
-                raise M.MeterError("manual_wh needs --manual-start and --manual-end")
-        return M.ManualMeter(start, end, unit=args.manual_unit, manual_scope=args.manual_scope)
+        if args.command == "bench-grimoire" and (args.manual_start is not None or args.manual_end is not None):
+            raise M.MeterError("bench-grimoire requires fresh manual readings around each path")
+        return M.ManualMeter(args.manual_start, args.manual_end, unit=args.manual_unit,
+                             manual_scope=args.manual_scope, resolution=args.manual_resolution)
     if name == "rapl":
         return M.RaplMeter()
     if name == "nvidia_smi":
@@ -62,6 +55,7 @@ def add_meter_args(p):
     g.add_argument("--meter-channel", type=int, default=0)
     g.add_argument("--meter-user")
     g.add_argument("--meter-pass")
+    g.add_argument("--manual-resolution", type=float, help="one display step in manual units")
     g.add_argument("--manual-start", type=float, help="manual meter reading before the run")
     g.add_argument("--manual-end", type=float, help="manual meter reading after the run")
     g.add_argument("--manual-unit", choices=["Wh", "mWh"], default="Wh")
@@ -109,11 +103,13 @@ def cmd_run(args):
         print("run needs --cmd", file=sys.stderr)
         return 2
     meter = build_meter(args)
-    receipt = R.measure(meter, R.run_command_workload(args.cmd, cwd=args.cwd, timeout=args.timeout),
+    receipt = R.measure(meter, R.run_command_workload(args.cmd, cwd=args.cwd, timeout=args.timeout, json_mode=args.json),
                         baseline_s=args.baseline_s, settle_s=args.settle_s, poll_hz=args.poll_hz,
                         tasks_offered=args.tasks, verify_cmd=args.verify_cmd, label=args.label,
                         cwd=args.cwd, idle_w=args.idle_w)
     _finish(receipt, args)
+    if receipt["meter_errors"]:
+        return 3
     return 0 if receipt["results"]["verified_tasks"] > 0 else 1
 
 
@@ -139,7 +135,7 @@ def cmd_bench(args):
         return 2
     backend = bg.backend_name(force_stdlib)
     meter = build_meter(args)
-    print(f"GRIMOIRE bench: {len(cases)} of {len(blob['cases'])} fresh width-4 cases, backend={backend}, meter={args.meter}")
+    print(f"GRIMOIRE bench: {len(cases)} of {len(blob['cases'])} fixed width-4 cases, backend={backend}, meter={args.meter}", file=sys.stderr)
     fields = bg.prepare(cases, force_stdlib)
 
     state = {}
@@ -152,7 +148,7 @@ def cmd_bench(args):
 
     def full_verify(result):
         labels = state.get("full")
-        if labels is None:
+        if labels is None or len(labels) != len(cases):
             return {"provided": True, "passed": False, "reason": "full batch did not run"}
         mism = sum(1 for l, c in zip(labels, cases) if bool(l) != bool(c["ref_y"]))
         return {"provided": True, "passed": mism == 0 and result.get("exit_code") == 0,
@@ -166,7 +162,7 @@ def cmd_bench(args):
                 "exit_code": 0, "compute_seconds": round(time.perf_counter() - t0, 6)}
 
     def filt_verify(result):
-        if "filtered" not in state or "full" not in state:
+        if any(len(state.get(k, [])) != len(cases) for k in ("full", "filtered")):
             return {"provided": True, "passed": False, "reason": "a path did not run"}
         cmp = bg.compare(cases, state["full"], state["filtered"])
         state["cmp"] = cmp
@@ -179,7 +175,12 @@ def cmd_bench(args):
     rec_full = R.measure(meter, full_workload, builtin_verifier=full_verify,
                          label=(args.label or "grimoire") + ":full", extra={"path": "full", "backend": backend}, **common)
     p_full = R.write_receipt(rec_full, args.receipts_dir)
-    rec_filt = R.measure(meter, filt_workload, builtin_verifier=filt_verify,
+    if rec_full["meter_errors"]:
+        print(f"Full measurement failed. Receipt {p_full}", file=sys.stderr)
+        if args.json:
+            print(json.dumps(rec_full))
+        return 3
+    rec_filt = R.measure(build_meter(args), filt_workload, builtin_verifier=filt_verify,
                          label=(args.label or "grimoire") + ":filtered", extra={"path": "filtered", "backend": backend}, **common)
     p_filt = R.write_receipt(rec_filt, args.receipts_dir)
 
@@ -188,6 +189,17 @@ def cmd_bench(args):
     tt = rec_filt["workload"].get("compute_seconds")
     gf, gt = rec_full["results"]["gross_joules"], rec_filt["results"]["gross_joules"]
     nf, nt = rec_full["results"]["net_joules"], rec_filt["results"]["net_joules"]
+    if rec_filt["meter_errors"]:
+        print(f"Filtered measurement failed. Receipt {p_filt}", file=sys.stderr)
+        if args.json:
+            print(json.dumps(rec_filt))
+        return 3
+    passed = bool(cmp) and bg.verification_passed(cmp) and all(
+        r["verification"]["passed"] for r in (rec_full, rec_filt))
+    quality_flags = {"DURATION_TOO_SHORT_FOR_POLL_RATE", "MANUAL_READING_NEAR_RESOLUTION",
+                     "UNKNOWN_DISPLAY_STEP"}
+    low_quality = any(w["code"] in quality_flags for r in (rec_full, rec_filt) for w in r["warnings"])
+    usable = passed and not low_quality
     comparison = {
         "instrument_version": R.VERSION,
         "benchmark": "grimoire-full-vs-2-input-prefilter",
@@ -195,15 +207,18 @@ def cmd_bench(args):
         "cases": len(cases),
         "audit_reference": "Astra GRIMOIRE audit 27 Dec 2026: 900 width-4 cases, AM cutoff 2.120886, 164 skipped, 0 misses, 18.63% estimated time reduction",
         "verification": cmp,
-        "verification_passed": bool(cmp) and bg.verification_passed(cmp),
+        "verification_passed": passed,
         "timing": {"full_compute_s": tf, "filtered_compute_s": tt,
                    "time_reduction_pct": round(100.0 * (1 - tt / tf), 3) if tf and tt else None},
         "energy": {
-            "meter": rec_full["meter"],
+            "meter": rec_full["meter"], "filtered_meter": rec_filt["meter"],
+            "uncertainty_j": None,
+            "warnings": {k: [w["code"] for w in r["warnings"]]
+                         for k, r in (("full", rec_full), ("filtered", rec_filt))},
             "full_gross_joules": gf, "filtered_gross_joules": gt,
             "full_net_joules": nf, "filtered_net_joules": nt,
-            "gross_joule_reduction_pct": round(100.0 * (1 - gt / gf), 3) if gf and gt is not None else None,
-            "net_joule_reduction_pct": round(100.0 * (1 - nt / nf), 3) if nf and nt is not None and nf > 0 else None,
+            "gross_joule_reduction_pct": round(100.0 * (1 - gt / gf), 3) if usable and gf and gt else None,
+            "net_joule_reduction_pct": round(100.0 * (1 - nt / nf), 3) if usable and nf and nt and nf > 0 and nt > 0 else None,
         },
         "receipts": {"full": os.path.basename(p_full), "filtered": os.path.basename(p_filt),
                      "full_sha256": rec_full["integrity"]["sha256"], "filtered_sha256": rec_filt["integrity"]["sha256"]},
@@ -214,7 +229,7 @@ def cmd_bench(args):
         ],
     }
     pc = R.write_receipt(comparison, args.receipts_dir)
-    pc_new = pc.replace("receipt_", "comparison_")
+    pc_new = os.path.join(args.receipts_dir, os.path.basename(pc).replace("receipt_", "comparison_", 1))
     os.replace(pc, pc_new)
 
     if args.json:
@@ -269,11 +284,13 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.command == "bench-grimoire" and args.cases is None:
         args.cases = 900 if (bg.np is not None and args.backend != "stdlib") else 90
+    if getattr(args, "tasks", 1) <= 0 or not 1 <= getattr(args, "cases", 1) <= 900:
+        ap.error("tasks must be positive and cases must be in 1..900")
     try:
         return args.func(args)
     except M.MeterError as exc:
         print(f"meter error: {exc}", file=sys.stderr)
-        print("No joules were recorded. Fix the meter or use --meter none.", file=sys.stderr)
+        print("Measurement incomplete. Check the meter or use --meter none.", file=sys.stderr)
         return 3
 
 

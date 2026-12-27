@@ -14,6 +14,10 @@ Stdlib only.
 from __future__ import annotations
 
 import glob
+import math
+import re
+import sys
+import http.client
 import json
 import os
 import platform
@@ -71,21 +75,32 @@ class Meter:
 # ---------------------------------------------------------------- HTTP helpers
 
 def _get_json(url, timeout, user=None, password=None):
-    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "instrument-cli/0.1"})
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "instrument-cli/0.1"})
+    except ValueError as exc:
+        raise MeterError("invalid meter address") from exc
     if user is not None:
         token = b64encode(f"{user}:{password or ''}".encode()).decode()
         req.add_header("Authorization", "Basic " + token)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
-    except urllib.error.HTTPError as exc:
-        raise MeterError(f"HTTP {exc.code} from {url}") from exc
-    except (urllib.error.URLError, OSError) as exc:
-        raise MeterError(f"cannot reach {url}: {exc}") from exc
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        raise MeterError("meter request failed") from exc
     try:
         return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
-        raise MeterError(f"non-JSON reply from {url}") from exc
+    except ValueError as exc:
+        raise MeterError("meter returned invalid JSON") from exc
+
+
+def reading(value):
+    try:
+        n = float(value)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise MeterError("expected numeric meter reading") from exc
+    if isinstance(value, bool) or not math.isfinite(n) or n < 0:
+        raise MeterError("expected finite non-negative meter reading")
+    return n
 
 
 def _base_url(host):
@@ -112,6 +127,8 @@ class ShellyMeter(Meter):
         self.base = _base_url(host)
         self.generation = generation
         self.channel = int(channel)
+        if self.channel < 0:
+            raise MeterError("Shelly channel must be non-negative")
         self.timeout = timeout
         self.user = user
         self.password = password
@@ -119,16 +136,19 @@ class ShellyMeter(Meter):
 
     def _gen1(self):
         data = _get_json(f"{self.base}/status", self.timeout, self.user, self.password)
-        meters = data.get("meters")
-        if not isinstance(meters, list) or len(meters) <= self.channel:
-            raise MeterError("Shelly Gen1 /status has no meters[%d].power" % self.channel)
-        return float(meters[self.channel]["power"])
+        channels = data.get("meters") if isinstance(data, dict) else None
+        if not isinstance(channels, list) or self.channel >= len(channels):
+            raise MeterError("Shelly Gen1 missing meter channel")
+        item = channels[self.channel]
+        if not isinstance(item, dict) or item.get("is_valid", True) is not True:
+            raise MeterError("Shelly Gen1 invalid channel")
+        return reading(item.get("power"))
 
     def _gen2(self):
         data = _get_json(f"{self.base}/rpc/Switch.GetStatus?id={self.channel}", self.timeout, self.user, self.password)
-        if "apower" not in data:
+        if not isinstance(data, dict) or "apower" not in data or data.get("errors"):
             raise MeterError("Shelly Gen2/3 Switch.GetStatus has no 'apower'")
-        return float(data["apower"])
+        return reading(data["apower"])
 
     def open(self):
         if self.generation in ("auto", "2", "3", "gen2", "gen3"):
@@ -148,7 +168,6 @@ class ShellyMeter(Meter):
     def describe(self):
         d = super().describe()
         d["detected_generation"] = self.detected
-        d["host"] = self.base
         return d
 
 
@@ -174,17 +193,12 @@ class TasmotaMeter(Meter):
             url += f"&user={quote(self.user)}&password={quote(self.password)}"
         data = _get_json(url, self.timeout)
         try:
-            return float(data["StatusSNS"]["ENERGY"]["Power"])
+            return reading(data["StatusSNS"]["ENERGY"]["Power"])
         except (KeyError, TypeError, ValueError) as exc:
             raise MeterError("Tasmota reply has no StatusSNS.ENERGY.Power") from exc
 
     def open(self):
         self.read_power_w()
-
-    def describe(self):
-        d = super().describe()
-        d["host"] = self.base
-        return d
 
 
 # ---------------------------------------------------------------- Tier 2
@@ -195,34 +209,59 @@ class ManualMeter(Meter):
     tier = TIER_MANUAL
     kind = "manual"
 
-    def __init__(self, start, end, unit="Wh", manual_scope="wall"):
+    def __init__(self, start=None, end=None, unit="Wh", manual_scope="wall", resolution=None):
         if unit not in ("Wh", "mWh"):
             raise MeterError("manual unit must be Wh or mWh")
         if manual_scope not in ("wall", "dc"):
             raise MeterError("manual scope must be wall or dc")
-        self.start = float(start)
-        self.end = float(end)
+        if start is None and end is not None:
+            raise MeterError("manual end requires a start reading")
+        self.start = None if start is None else reading(start)
+        self.end = None if end is None else reading(end)
+        self.preset = end is not None
+        self.resolution = None if resolution is None else reading(resolution)
+        if self.resolution == 0:
+            raise MeterError("display resolution must be positive")
         self.unit = unit
         self.manual_scope = manual_scope
         if manual_scope == "wall":
             self.scope = "hand-read AC wall energy meter (e.g. Kill-A-Watt)"
         else:
             self.scope = "hand-read DC energy meter (e.g. USB-C inline FNB48/FNB58) - device input, not AC wall"
-        if self.end < self.start:
+        if self.preset and self.end < self.start:
             raise MeterError("manual end reading is lower than start reading (meter reset or typo)")
 
+    def _ask(self, when, label):
+        print(f"{label or 'run'} | reading {when} the workload ({self.unit}): ",
+              file=sys.stderr, end="", flush=True)
+        try:
+            return reading(input())
+        except (EOFError, OSError) as exc:
+            raise MeterError("manual meter needs a register reading on stdin") from exc
+
+    def before(self, label):
+        if self.start is None:
+            self.start = self._ask("BEFORE", label)
+
+    def after(self, label):
+        if self.end is None:
+            self.end = self._ask("AFTER", label)
+        if self.end < self.start:
+            raise MeterError("manual register went backwards")
+
     def gross_joules(self):
-        delta = self.end - self.start
-        return delta * (J_PER_WH if self.unit == "Wh" else J_PER_MWH)
+        return reading((self.end - self.start) * (J_PER_WH if self.unit == "Wh" else J_PER_MWH))
 
     def resolution_j(self):
-        # Assume the display's last digit is the resolution: 0.001 unit.
-        return 0.001 * (J_PER_WH if self.unit == "Wh" else J_PER_MWH)
+        if self.resolution is None:
+            return None
+        return reading(self.resolution * (J_PER_WH if self.unit == "Wh" else J_PER_MWH))
 
     def describe(self):
         d = super().describe()
         d.update({"start_reading": self.start, "end_reading": self.end, "unit": self.unit,
-                  "manual_scope": self.manual_scope})
+                  "manual_scope": self.manual_scope, "preset_pair": self.preset,
+                  "display_step_j": self.resolution_j()})
         return d
 
 
@@ -240,6 +279,8 @@ def rapl_domains():
                 name = fh.read().strip()
         except OSError:
             name = base
+        if not re.fullmatch(r"package-[0-9]+", name):
+            continue
         energy = os.path.join(d, "energy_uj")
         try:
             with open(os.path.join(d, "max_energy_range_uj")) as fh:
@@ -261,37 +302,41 @@ class RaplMeter(Meter):
         self.domains = []
 
     def open(self):
-        doms = rapl_domains()
-        if not doms:
-            raise MeterError("no /sys/class/powercap/intel-rapl:* domains on this machine")
-        readable = []
-        for name, path, mx in doms:
-            try:
-                with open(path) as fh:
-                    fh.read()
-                readable.append((name, path, mx))
-            except OSError as exc:
-                self.last_error = f"{path}: {exc.strerror}"
-        if not readable:
-            raise MeterError("RAPL energy counters exist but are not readable ("
-                             + getattr(self, "last_error", "permission denied")
-                             + "). Since 2020 they are root-only on most kernels.")
-        self.domains = readable
+        self.domains = [(n, p, mx) for n, p, mx in rapl_domains()
+                        if re.fullmatch(r"package-[0-9]+", n)]
+        if not self.domains or len({n for n, _, _ in self.domains}) != len(self.domains):
+            raise MeterError("no unambiguous RAPL package counters")
+        self.previous = {}
+        self.raw_uj = {}
+        self.total_uj = 0
+        self.read_energy_j()  # require every package and prime its independent counter
 
     def read_energy_j(self):
-        total = 0
-        for _, path, _ in self.domains:
-            with open(path) as fh:
-                total += int(fh.read().strip())
-        return total / 1e6
-
-    def wrap_j(self):
-        ranges = [mx for _, _, mx in self.domains if mx]
-        return min(ranges) / 1e6 if ranges else None
+        current = {}
+        increase = 0
+        for name, path, mx in self.domains:
+            try:
+                with open(path) as fh:
+                    value = int(fh.read().strip())
+            except (OSError, ValueError) as exc:
+                raise MeterError(f"cannot read {name} energy counter") from exc
+            if value < 0 or (mx is not None and (mx <= 0 or value > mx)):
+                raise MeterError(f"{name} counter outside range")
+            delta = value - self.previous.get(name, value)
+            if delta < 0:
+                if not mx:
+                    raise MeterError(f"unknown rollover range for {name}")
+                delta += mx
+            current[name] = value
+            increase += delta
+        self.total_uj += increase
+        self.raw_uj = self.previous = current
+        return self.total_uj / 1e6
 
     def describe(self):
         d = super().describe()
         d["domains"] = [n for n, _, _ in self.domains]
+        d["max_energy_range_uj"] = {n: mx for n, _, mx in self.domains}
         return d
 
 
@@ -303,7 +348,12 @@ class NvidiaSmiMeter(Meter):
     default_poll_hz = 5.0
 
     def __init__(self, gpu_index=None):
+        if gpu_index is not None and gpu_index < 0:
+            raise MeterError("GPU index must be non-negative")
         self.gpu_index = gpu_index
+
+    def describe(self):
+        return dict(super().describe(), gpu_index=self.gpu_index)
 
     def _query(self):
         exe = shutil.which("nvidia-smi")
@@ -316,17 +366,14 @@ class NvidiaSmiMeter(Meter):
             raise MeterError(f"nvidia-smi failed: {exc}") from exc
         if out.returncode != 0:
             raise MeterError("nvidia-smi returned an error: " + out.stderr.strip())
-        vals = []
-        for line in out.stdout.strip().splitlines():
-            try:
-                vals.append(float(line.strip()))
-            except ValueError:
-                raise MeterError(f"nvidia-smi power.draw not a number: {line.strip()!r} (unsupported on this GPU?)")
-        if not vals:
+        lines = out.stdout.strip().splitlines()
+        if not lines:
             raise MeterError("nvidia-smi reported no GPUs")
         if self.gpu_index is not None:
-            return vals[int(self.gpu_index)]
-        return sum(vals)
+            if self.gpu_index >= len(lines):
+                raise MeterError("GPU index out of range")
+            return reading(lines[self.gpu_index])
+        return reading(sum(reading(line) for line in lines))
 
     def open(self):
         self._query()
@@ -350,21 +397,14 @@ BACKENDS = ("shelly", "tasmota", "manual_wh", "rapl", "nvidia_smi", "none")
 def probe():
     """Report which meters this machine can see locally. Never contacts the network."""
     report = {"platform": platform.platform(), "meters": []}
-    doms = rapl_domains()
-    if not doms:
-        report["meters"].append({"backend": "rapl", "tier": "3 SUBSYSTEM_SENSOR", "available": False,
-                                 "detail": "no /sys/class/powercap/intel-rapl:* (not Linux, no RAPL, or hidden in a container/VM)"})
-    else:
-        ok, detail = [], []
-        for name, path, _ in doms:
-            try:
-                with open(path) as fh:
-                    val = int(fh.read().strip())
-                ok.append(f"{name}={val} uJ")
-            except OSError as exc:
-                detail.append(f"{name}: {exc.strerror}")
-        report["meters"].append({"backend": "rapl", "tier": "3 SUBSYSTEM_SENSOR", "available": bool(ok),
-                                 "detail": "; ".join(ok + detail)})
+    cpu = RaplMeter()
+    try:
+        cpu.open()
+        available, detail = True, ", ".join(cpu.describe()["domains"])
+    except MeterError as exc:
+        available, detail = False, str(exc)
+    report["meters"].append({"backend": "rapl", "tier": "3 SUBSYSTEM_SENSOR",
+                             "available": available, "detail": detail})
     exe = shutil.which("nvidia-smi")
     if not exe:
         report["meters"].append({"backend": "nvidia_smi", "tier": "3 SUBSYSTEM_SENSOR", "available": False,

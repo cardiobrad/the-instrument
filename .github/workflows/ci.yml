@@ -1,0 +1,49 @@
+name: Instrument CI
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.8', '3.10', '3.11', '3.12', '3.13', '3.14']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Standard library suite
+        run: python -m unittest discover -s tests -v
+      - name: Optional NumPy replay
+        if: matrix.python == '3.12'
+        run: |
+          python -m pip install numpy
+          python instrument.py bench-grimoire --backend numpy --cases 900 --meter none --json > comparison.json
+          python - <<'PY'
+          import json
+          with open('comparison.json') as f:
+              c = json.load(f)
+          v = c['verification']
+          assert c['verification_passed']
+          assert (v['cases'], v['positives_full'], v['skipped_by_filter'], v['missed_positives']) == (900, 519, 164, 0)
+          assert c['energy']['full_gross_joules'] is None and c['energy']['filtered_gross_joules'] is None
+          PY
+          python instrument.py verify-receipt receipts/*.json
+  tag-v01:
+    needs: tests
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'cardiobrad/the-instrument' && github.event.head_commit.message == 'Release Instrument CLI v0.1'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create v0.1 only at the tested main head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref=refs/tags/v0.1 -f sha="$GITHUB_SHA"
