@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -68,6 +69,30 @@ class Protocol(unittest.TestCase):
                 self.assertEqual(self.cli("run", "--meter", "manual_wh", "--cmd", "unused"), 3)
         with patch("builtins.input", side_effect=["2", "1"]):
             self.assertEqual(self.cli("run", "--meter", "manual_wh", "--cmd", "exit 0"), 3)
+
+    def test_idle_request_must_finish_before_work_starts(self):
+        # Keep the first background request outstanding across the planned
+        # baseline boundary. The driver returns power at reply time.
+        active = threading.Event()
+        request = threading.Event()
+        def delayed_read():
+            if threading.current_thread() is not threading.main_thread() and not request.is_set():
+                request.set()
+                time.sleep(.08)
+            return 30 if active.is_set() else 10
+        def workload():
+            active.set()
+            time.sleep(.15)
+            active.clear()
+            return {"exit_code": 0}
+        m = M.TasmotaMeter("example.invalid")
+        with patch.object(m, "read_power_w", delayed_read):
+            receipt = R.measure(m, workload, baseline_s=.04, settle_s=.03, poll_hz=50)
+        self.assertTrue(request.is_set())
+        self.assertEqual(receipt["results"]["baseline_power_w"], 10)
+        self.assertFalse(receipt["meter_errors"])
+        self.assertTrue(all(row["value"] == 10 for row in receipt["samples"]
+                            if row["phase"] == "baseline"))
 
     def test_midrun_outage_does_not_bridge_gap(self):
         active = threading.Event()

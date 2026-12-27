@@ -107,8 +107,25 @@ class Sampler(threading.Thread):
         self.phase = "baseline"
         self._stop_event = threading.Event()
         self.raw_counters = {}
+        self._read_lock = threading.Lock()
+
+    def begin_active(self):
+        # An in-flight idle request can otherwise report workload watts as idle.
+        if not self._read_lock.acquire(timeout=10):
+            raise MeterError("baseline sample timed out")
+        try:
+            if self.errors:
+                raise MeterError("baseline sampling failed")
+            self.phase = "active"
+            return time.monotonic()
+        finally:
+            self._read_lock.release()
 
     def sample(self):
+        with self._read_lock:
+            self._read()
+
+    def _read(self):
         phase = self.phase
         t = time.monotonic()
         try:
@@ -126,6 +143,9 @@ class Sampler(threading.Thread):
             self._stop_event.set()
 
     def run(self):
+        # One synchronous sample already exists. Offset the periodic grid
+        # so integer-second windows need not coincide with a scheduled poll.
+        self._stop_event.wait(self.period / 2)
         while not self._stop_event.is_set():
             t = time.monotonic()
             self.sample()
@@ -295,11 +315,7 @@ def measure(meter, workload, *, baseline_s=3.0, settle_s=2.0, poll_hz=None,
             sampler.start()
             try:
                 time.sleep(baseline_s)
-                if sampler.errors:
-                    raise MeterError("baseline sampling failed")
-                tb1 = time.monotonic()
-                sampler.phase = "active"
-                ta0 = time.monotonic()
+                tb1 = ta0 = sampler.begin_active()
                 active_offset = ta0 - tb0
                 try:
                     result = workload()
@@ -345,7 +361,9 @@ def measure(meter, workload, *, baseline_s=3.0, settle_s=2.0, poll_hz=None,
             else:
                 wrap = meter.wrap_j() if hasattr(meter, "wrap_j") else None
                 if baseline_s > 0 and len(base_pts) >= 2 and tb1 > tb0:
-                    baseline_w = energy_counter_delta(pts, tb0, tb1, wrap) / (tb1 - tb0)
+                    lo, hi = base_pts[0][0], base_pts[-1][0]
+                    if hi > lo:
+                        baseline_w = energy_counter_delta(base_pts, lo, hi, wrap) / (hi - lo)
                 if settle_s > 0 and len(settle_pts) >= 2 and ts1 > ta1:
                     settle_mean_w = energy_counter_delta(pts, ta1, ts1, wrap) / (ts1 - ta1)
                 if len(pts) >= 2:
