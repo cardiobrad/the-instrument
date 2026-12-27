@@ -25,7 +25,7 @@ import time
 
 from meters import MeterError, reading
 
-VERSION = "0.1"
+VERSION = "0.1.1-trial1"
 SHORT_RUN_S = 10.0
 
 
@@ -95,6 +95,31 @@ def energy_counter_delta(samples, t_start, t_end, wrap_j=None):
 
 # ---------------------------------------------------------------- sampling
 
+def timing_faults(windows, start, end, period):
+    """Inspect host request/response intervals, never infer a device timestamp.
+
+    Reject ambiguous workload boundaries and undersampled intervals.
+    These are trial acceptance rules, not calibrated accuracy bounds.
+    """
+    faults = []
+    for i, (sent, received) in enumerate(windows):
+        codes = []
+        if sent < start <= received:
+            codes.append("READ_CROSSED_START")
+        if sent < end <= received:
+            codes.append("READ_CROSSED_END")
+        if sent < end and received >= start and received - sent > period:
+            codes.append("ACTIVE_READ_TOO_SLOW")
+        if i and windows[i-1][0] < end and sent > start:
+            if sent - windows[i-1][0] > 2 * period:
+                codes.append("ACTIVE_SAMPLE_GAP")
+        for code in codes:
+            faults.append({"phase": "active", "error": code, "sample_index": i})
+    if not windows or windows[0][0] > start or windows[-1][0] < end:
+        faults.append({"phase": "active", "error": "UNBRACKETED_WORKLOAD"})
+    return faults
+
+
 class Sampler(threading.Thread):
     """Polls a meter at a fixed rate and records (monotonic t, value, phase)."""
 
@@ -103,6 +128,7 @@ class Sampler(threading.Thread):
         self.meter = meter
         self.period = 1.0 / float(poll_hz)
         self.samples = []
+        self.windows = []
         self.errors = []
         self.phase = "baseline"
         self._stop_event = threading.Event()
@@ -116,6 +142,12 @@ class Sampler(threading.Thread):
         try:
             if self.errors:
                 raise MeterError("baseline sampling failed")
+            # A slow final idle reply can leave the preceding request stale.
+            # Re-sample while still idle rather than relaxing the gap guard.
+            if self.windows and time.monotonic() - self.windows[-1][0] > self.period:
+                self._read()
+                if self.errors:
+                    raise MeterError("last idle sample failed")
             self.phase = "active"
             return time.monotonic()
         finally:
@@ -135,6 +167,7 @@ class Sampler(threading.Thread):
                     self.raw_counters[t] = dict(self.meter.raw_uj)
             else:
                 v = reading(self.meter.read_power_w())
+            self.windows.append((t, time.monotonic()))
             self.samples.append((t, v, phase))
         except Exception as exc:
             # A driver failure must never silently kill the sampler or expose its URL.
@@ -296,6 +329,7 @@ def measure(meter, workload, *, baseline_s=3.0, settle_s=2.0, poll_hz=None,
     active_offset = None
     started_utc = _utc_now()
     samples_record = []
+    windows = []
     raw = []
     meter_errors = []
     baseline_w = None
@@ -330,14 +364,25 @@ def measure(meter, workload, *, baseline_s=3.0, settle_s=2.0, poll_hz=None,
             if not sampler.errors:
                 sampler.sample()  # bracket the active window even with zero settle time
             meter_errors = sampler.errors
-            raw = sorted(sampler.samples, key=lambda s: s[0])
+            # Reads are serialized. Retain this order to associate each value
+            # with the corresponding start and finish of the host read.
+            raw = list(sampler.samples)
+            windows = list(sampler.windows)
             samples_record = [{"t_s": round(t - tb0, 6), "value": v, "phase": ph,
+                               "reply_s": round(reply - tb0, 6),
+                               "read_duration_s": round(reply - t, 6),
                                **({"package_uj": sampler.raw_counters[t]} if t in sampler.raw_counters else {}),
                                "unit": "J_cumulative" if meter.kind == "energy" else "W"}
-                              for t, v, ph in raw]
+                              for (t, v, ph), (_, reply) in zip(raw, windows)]
             if meter_errors:
                 warnings.append({"code": "METER_READ_ERRORS",
                                  "detail": f"{len(meter_errors)} meter reads failed during the run"})
+            else:
+                faults = timing_faults(windows, ta0, ta1, sampler.period)
+                if faults:
+                    meter_errors.extend(faults)
+                    warnings.append({"code": "UNRELIABLE_METER_TIMING",
+                                     "detail": ", ".join(sorted({f["error"] for f in faults}))})
             base_pts = [(t, v) for t, v, ph in raw if ph == "baseline"]
             settle_pts = [(t, v) for t, v, ph in raw if ph == "settle"]
             pts = [(t, v) for t, v, _ in raw]
@@ -438,6 +483,9 @@ def measure(meter, workload, *, baseline_s=3.0, settle_s=2.0, poll_hz=None,
         warnings.append({"code": "DC_INPUT_NOT_AC_WALL",
                          "detail": "Manual DC meter reads device input power after the charger/PSU losses; not AC wall power."})
     rate = achieved_hz or poll_hz
+    if meter.is_wall_plug:
+        warnings.append({"code": "PLUG_REFRESH_UNVERIFIED",
+                         "detail": "Trial estimate only. Host timestamps cannot detect all cached or averaged values."})
     if meter.is_wall_plug and (duration < SHORT_RUN_S or duration * min(rate, poll_hz) < 10):
         warnings.append({"code": "DURATION_TOO_SHORT_FOR_POLL_RATE",
                          "detail": f"wall-plug run lasted {duration:.2f} s at ~{rate:.2f} Hz polling. Polling cannot establish plug refresh rate. Short runs risk aliasing. Aim for 60 s and at least ten samples."})
@@ -471,6 +519,10 @@ def measure(meter, workload, *, baseline_s=3.0, settle_s=2.0, poll_hz=None,
             "baseline_s": baseline_s if meter.kind in ("energy", "power") else 0.0,
             "settle_s": settle_s if meter.kind in ("energy", "power") else 0.0,
             "active_start_s": _r(active_offset),
+            "active_end_s": _r(ta1 - tb0) if windows else None,
+            "max_read_duration_s": _r(max((b-a for a, b in windows), default=None)),
+            "timestamp_basis": "host request start, device sample time unknown" if windows else None,
+            "timing_policy": "trial1: reject boundary crossings, active reads >1 period or gaps >2 periods" if windows else None,
             "power_refresh_hz": None,
             "energy_uncertainty_j": None,
             "manual_rounding_bound_j": meter.resolution_j() if meter.kind == "manual" else None,

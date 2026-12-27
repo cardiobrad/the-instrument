@@ -1,4 +1,38 @@
-# The Instrument CLI v0.1
+# The Instrument · offline meter trial
+
+Run this independent software check with Git and Python 3.8 or newer. The test needs no physical meter, account, credentials or package installation. Once cloned it runs offline. This branch is experimental. The public v0.1 release does not include the timing fix.
+
+## Quick start
+
+Clone the trial branch in a terminal.
+
+```sh
+git clone --depth 1 --branch meter-trial https://github.com/cardiobrad/the-instrument.git instrument-trial
+cd instrument-trial
+```
+
+Run **one** command for your system.
+
+| System | Command |
+| --- | --- |
+| Windows | `py check_trial.py` |
+| Linux or macOS | `python3 check_trial.py` |
+
+The simulated meter takes about 27 seconds. The delayed reading should say `reported=None`. That is the expected safeguard. The next check runs six GRIMOIRE cases and verifies three receipt hashes.
+
+Review **send-back.txt** and copy the text to the person who invited you. Include your meter make and model if available. Nothing is uploaded. Save the summary before rerunning because the next run replaces it. Do not share credentials or network details.
+
+For the optional 900-case run, add `--full`. NumPy speeds up that run. See [START-HERE.txt](START-HERE.txt) for the expected counts.
+
+## Measurement limits
+
+The trial records host request and reply times. A read crossing a workload boundary, an active read longer than one polling period, a request gap over two periods overlapping the job or an unbracketed interval invalidates the meter score. These thresholds are conservative engineering choices. If this happens, the CLI records the timing fault and returns exit 3 for an invalid measurement. The result of work verification is retained. No automatic retries are used.
+
+All smart-plug results carry PLUG_REFRESH_UNVERIFIED. Comparator energy reduction percentages for these plugs are disabled in this trial. Where a run passes the timing guard, any power, energy or task-per-joule values are exploratory. A device may reply promptly with a cached reading. Earlier v0.1 receipts lack reply timestamps, so a successful digest check cannot retrospectively clear them.
+
+Use `python timing_sweep.py` for deterministic synthetic traces or `python -m unittest discover -s tests -v` for all checks, including localhost mock meters. These checks do not calibrate real instruments.
+
+## Upstream use and limits
 
 **What work passed verification, and how much energy did the workload use?**
 

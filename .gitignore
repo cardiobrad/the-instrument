@@ -3,3 +3,5 @@ __pycache__/
 receipts/*.json
 .DS_Store
 .venv/
+send-back.txt
+synthetic_sweep.csv

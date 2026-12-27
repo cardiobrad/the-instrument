@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The Instrument CLI v0.1 - joule measurement and verified-work benchmark harness.
+"""The Instrument CLI v0.1.1-trial1 - joule measurement and verified-work benchmark harness.
 
   python3 instrument.py probe-meters
   python3 instrument.py run --meter none --cmd "..." --verify-cmd "..."
@@ -196,7 +196,7 @@ def cmd_bench(args):
         return 3
     passed = bool(cmp) and bg.verification_passed(cmp) and all(
         r["verification"]["passed"] for r in (rec_full, rec_filt))
-    quality_flags = {"DURATION_TOO_SHORT_FOR_POLL_RATE", "MANUAL_READING_NEAR_RESOLUTION",
+    quality_flags = {"PLUG_REFRESH_UNVERIFIED", "DURATION_TOO_SHORT_FOR_POLL_RATE", "MANUAL_READING_NEAR_RESOLUTION",
                      "UNKNOWN_DISPLAY_STEP"}
     low_quality = any(w["code"] in quality_flags for r in (rec_full, rec_filt) for w in r["warnings"])
     usable = passed and not low_quality
@@ -255,7 +255,7 @@ def cmd_bench(args):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="instrument.py", description="The Instrument CLI v0.1 - honest joule measurement for verified work")
+    ap = argparse.ArgumentParser(prog="instrument.py", description="The Instrument CLI v0.1.1-trial1 - honest joule measurement for verified work")
     sub = ap.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("probe-meters", help="show which meters this machine can read")

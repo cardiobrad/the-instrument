@@ -1,0 +1,39 @@
+THE INSTRUMENT | Offline trial 0.1.1-trial1
+
+Please try one check. No smart plug, password, board or internet needed.
+
+1. Clone the trial branch in a terminal with Git installed.
+   git clone --depth 1 --branch meter-trial https://github.com/cardiobrad/the-instrument.git instrument-trial
+   cd instrument-trial
+2. Confirm that check_trial.py is in this folder.
+3. Run one command with Python 3.8 or newer.
+
+Windows       py check_trial.py
+Linux / Mac   python3 check_trial.py
+
+Allow about 30 seconds for the simulated plug and additional time for six
+GRIMOIRE cases. A slower machine without NumPy may take longer.
+
+4. Review send-back.txt and share that text with the project owner. It is overwritten
+   each time. Nothing is sent automatically. A FAIL is useful too.
+   If the program stops unexpectedly, say where it stopped. Keep local
+   paths, screenshots, passwords, meter addresses and site details private.
+
+Expected behaviour
+The first synthetic case reports roughly 312 simulated joules.
+The second intentionally delays a reading. A null result is the correct
+outcome. The six-case smoke test checks labels and receipt consistency.
+All real energy values stay null. This check never talks to a meter.
+
+Optional full benchmark, preferably with NumPy already installed
+Windows       py check_trial.py --full
+Linux / Mac   python3 check_trial.py --full
+
+Expected on the full fixed set only: 900 cases, 519 positives, 164 simulations
+skipped, no misses. This mode can be very slow without NumPy. Only the
+compact summary is saved by check_trial.py. It removes temporary receipts.
+For persistent receipts, use instrument.py as described in README.md.
+
+This is an experimental branch based on cardiobrad/the-instrument tag v0.1
+(220867ace0841552f8cdca0ce95ad5a162bf13b9). It is not a published release.
+No claim of wall energy savings. Please leave hardware testing for later.
