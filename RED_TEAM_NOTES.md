@@ -1,35 +1,41 @@
-# RED TEAM NOTES — The Instrument CLI v0.1
+# Measurement limits and failure modes
 
-Written from the attacker's side: how could a joule number from this tool be wrong, gamed or oversold?
+These notes apply to the v0.1 measurement code. A valid receipt can still contain a poor estimate. Check the measurement window, the meter and the verifier before comparing runs.
 
 ## 1. Smart-plug aliasing (1 Hz updates)
 Most smart plugs refresh power about once per second, and some average over that second. Polling faster than the plug updates just repeats the same value. A run shorter than ~10 s may catch one or two updates, or none at the right moment, so the integral can be badly off.
 **v0.1:** warns `DURATION_TOO_SHORT_FOR_POLL_RATE` when a wall-plug run is under 10 s at any polling rate or covers fewer than ten nominal polling intervals. Records requested and achieved poll rates.
-**Still on you:** make workloads last 60 s or more by repeating them.
+**Check:** Repeating workloads for 60 s or more can help with short runs. Even a long run can miss bursts if sampling always falls between them.
+
+### Delayed and cached readings
+
+v0.1 timestamps requests. If a reply arrives late, the recorded time can place a power sample on the wrong side of the workload boundary. In one simulated 30 W, 10.4 s run, the expected energy was 312 J and the delayed estimate was 283 J. This was a software test.
+
+The [meter trial](https://github.com/cardiobrad/the-instrument/tree/meter-trial#measurement-limits) checks request and reply timing. These checks cannot establish when the device last updated its reading. Where possible, compare the integrated samples with the change in the device’s cumulative energy register over the same interval. Agreement between two readings from the same device does not establish calibration.
 
 ## 2. Wall vs subsystem
 This RAPL driver counts named package domains only. nvidia-smi counts the GPU board. Neither includes the PSU's losses, motherboard, fans, storage, or the other chip. A GPU-only "joules per token" can look several times better than the wall.
 **v0.1:** Tier 3 is labelled `NOT_WALL_POWER — CPU PACKAGE ONLY` / `GPU BOARD ONLY`, and every such run carries `SUBSYSTEM_ONLY_NOT_WALL`. Receipts store the tier, so a comparison script can refuse to mix tiers.
-**Still on you:** never put Tier 3 and Tier 1 numbers in the same table without saying so.
+**Check:** never put Tier 3 and Tier 1 numbers in the same table without saying so.
 
 ## 3. PSU efficiency curve
 A PSU is least efficient at very low load and its efficiency changes with load. Idle wall watts already include idle PSU losses; the extra watts under load include extra PSU losses. Net joules at the wall therefore include the PSU, which is correct for "what it costs to run" but means two machines with different PSUs are not comparing chips.
 **v0.1:** reports gross and net separately and records the meter scope. It does not try to correct for PSU efficiency.
 
-## 4. Idle-baseline gaming
+## 4. Idle baseline errors
 Net joules = gross − idle × time. Inflate the idle baseline (leave a download, a compile, a browser video or a model loading running during the baseline) and net joules shrink, even going negative.
 **v0.1:** warns `NET_NEGATIVE`; warns `SETTLE_ABOVE_BASELINE` if power after the run stays above the idle baseline; warns `BASELINE_TOO_SHORT` under 2 s. Gross joules are shown when measurable, so a gamed net cannot hide the total.
-**Still on you:** close background work, and use a longer baseline (10–30 s).
+**Check:** close background work, and use a longer baseline (10–30 s).
 
-## 5. Cache and warm-up cheats
+## 5. Cache and warm-up effects
 A second run can be faster because the model is already loaded, files are in the page cache, or the CPU is already boosted. Comparing a warm filtered run with a cold full run flatters the filter.
 **v0.1:** `bench-grimoire` runs full first, then filtered, in one process, and the comparison receipt says so. Both paths share the same embedded fields, and embedding is excluded from both timings, as in the audit.
-**Still on you:** repeat runs, swap the order, and report spread.
+**Check:** Use a separate harness to run both orders and report the spread. The built-in benchmark runs the full pass first.
 
-## 6. Garbage output getting a score
+## 6. Weak verification
 A system can be fast and cheap by producing wrong answers.
 **v0.1:** verification is mandatory. Failed, missing or crashed → `verified_tasks = 0`, `joules_per_verified_task = null`. The energy spent is still reported.
-**Still on you:** the verifier is only as good as you write it. `test -s out.txt` proves a file is non-empty, not that the answer is right.
+**Check:** the verifier is only as good as you write it. `test -s out.txt` proves a file is non-empty, not that the answer is right.
 
 ## 7. Manual meter resolution and window
 A hand-read register has limited resolution (often 0.001 kWh = 3.6 kJ, or 0.001 Wh on USB meters). Short runs can be smaller than one count. The register also keeps counting between your readings, including time before and after the workload.
@@ -41,7 +47,7 @@ The SHA-256 covers canonical JSON excluding the integrity block. Formatting chan
 
 ## 9. Laptop battery and charging
 On a laptop, wall power includes battery charging, and the battery can supply part of the load. Either breaks the link between wall joules and compute joules.
-**Still on you:** measure with the battery full or charge-limited, plugged in, same brightness and power mode.
+**Check:** measure with the battery full or charge-limited, plugged in, same brightness and power mode.
 
 ## 10. Shared machines and thermal drift
 Other processes, thermal throttling and CPU boost change both time and power. A hot machine after a long run draws differently.

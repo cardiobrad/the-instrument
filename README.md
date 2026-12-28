@@ -1,21 +1,46 @@
-# The Instrument CLI v0.1
+# The Instrument
 
-**What work passed verification, and how much energy did the workload use?**
+**What work passed verification? How many joules did it cost?**
 
-Run a command or replay a fixed GRIMOIRE challenge. The CLI writes a JSON receipt and reports gross joules per verified task when a meter is available. A missing meter leaves joules null. A failed check leaves the score null even if energy was consumed.
+The Instrument is a Python command-line tool for running a workload, checking its output and saving a JSON receipt. You can supply your own command and verifier or replay the bundled GRIMOIRE benchmark.
 
-This is a software measurement harness. Physical plug accuracy, energy savings and total system cost require separate evidence. The measured interval excludes verification, receipt writing, launch of the harness itself and any post-run energy tail. GRIMOIRE also excludes shared field preparation. Include these costs separately before making end-to-end claims.
+A receipt records elapsed time and how many tasks passed verification. With a meter, it also records the energy estimate and what the meter covers. Without a meter, the joule fields stay `null`. If verification fails, the run earns no verified tasks and the energy per verified task stays `null`.
 
-## Try it
+## What we have verified
 
-Use Python 3.8+ with the standard library. NumPy is optional and speeds up GRIMOIRE. On Windows use `py` if `python3` is unavailable. CI runs on Linux.
+The GRIMOIRE benchmark runs the same 900 cases twice. The first pass simulates every case. The second uses a two-feature filter to skip some simulations. Both passes are checked against the stored labels.
+
+| Fixed challenge | Full pass | Filtered pass |
+|---|---:|---:|
+| Cases checked | 900 | 900 |
+| Simulations run | 900 | 736 |
+| Positive cases found | 519 | 519 |
+| Missed positives | 0 | 0 |
+| Energy at the wall | Unmeasured | Unmeasured |
+
+The filter skipped **164 simulations** on this dataset. The [automated replay](.github/workflows/ci.yml) uses no meter. Whether skipping those simulations saves energy remains an open question. The replay does not test the AR-01 analogue board.
+
+## Which version should I use?
+
+- **Main** contains the v0.1 measurement code. Start here to run a workload or reproduce the benchmark. Delayed smart-plug replies can bias the energy estimate without triggering a warning in this version.
+- **[Experimental meter trial](https://github.com/cardiobrad/the-instrument/tree/meter-trial#quick-start)** adds reply timing checks and an offline test called `check_trial.py`. It rejects certain delayed readings. A plug can still return a cached value quickly, so the trial suppresses smart-plug energy reduction percentages.
+
+## Try it without a meter
+
+From the repository root, use Python 3.8 or later. The standard library is enough. NumPy is optional and speeds up GRIMOIRE.
+
+| System | Six-case check |
+|---|---|
+| Windows | `py instrument.py bench-grimoire --meter none --cases 6` |
+| Linux or macOS | `python3 instrument.py bench-grimoire --meter none --cases 6` |
+
+To check a saved receipt, replace the example filename with the path printed by your run. On Windows, substitute `py` for `python3` throughout.
 
 ```sh
-python3 instrument.py probe-meters
-python3 instrument.py bench-grimoire --meter none --cases 6
-python3 instrument.py verify-receipt receipts/*.json
-python3 -m unittest discover -s tests -v
+python3 instrument.py verify-receipt receipts/receipt_example.json
 ```
+
+## Run your own workload
 
 For a generic workload, run trusted commands only. Both command strings go through your shell.
 
@@ -26,6 +51,8 @@ python3 instrument.py run --meter none --cmd "python3 solve.py" --verify-cmd "py
 Supply your own scripts. A zero verifier exit status credits **all** declared tasks only if the workload also succeeds. Check the actual outputs, count and freshness. A weak verifier or an inflated task count can invalidate a score. The CLI cannot independently infer task value. With no verifier the run earns zero verified tasks. Use `--cwd`, `--timeout`, `--receipts-dir` or `--json` as needed. JSON mode sends workload stdout to stderr.
 
 ## Meter selection
+
+Run `python3 instrument.py probe-meters` to check for local sensors. Pick a meter that covers the part of the system you want to study.
 
 | Tier | Option | What the reading covers |
 |---|---|---|
@@ -57,6 +84,8 @@ The full batch always runs first. Preparation is shared. Cache, thermal drift an
 
 ## Interpreting energy and uncertainty
 
+The timed interval excludes launching the harness, verification, receipt writing and any energy used after the workload finishes. GRIMOIRE also excludes shared field preparation. Account for these costs separately when evaluating the whole process.
+
 - Sampled meters use a 3 s idle window, active workload and 2 s settle window by default. Power uses trapezoids with interpolated boundaries. Counters use interpolated cumulative differences. Timestamps track host requests. Device latency, averaging and internal refresh remain unknown.
 - Gross is active-window energy. Net subtracts idle watts times workload seconds. A negative net is a warning. An absent baseline leaves net null. Neither time saved nor simulations skipped gives a joule measurement.
 - Aim for at least 60 seconds per path on plugs. Polling at 10 Hz cannot turn a 1 Hz device into a 10 Hz sensor. Wall runs under 10 seconds or fewer than ten nominal polling intervals warn and withhold comparison percentages. A power trace without an active sample is invalid.
@@ -75,5 +104,11 @@ The CLI omits command text, verifier output and meter addresses from new receipt
 | 3 | Meter failure or insufficient sample coverage |
 
 Opening and baseline errors can stop before a receipt exists. A failed active or settle read invalidates energy even if work passed. A diagnostic receipt retains samples and null scores. No comparison is issued for a failed meter path. A previous completed path may already have a receipt.
+
+## Run the tests
+
+```sh
+python3 -m unittest discover -s tests -v
+```
 
 See [RED_TEAM_NOTES.md](RED_TEAM_NOTES.md) for limitations and [LICENSE](LICENSE) for the MIT terms.

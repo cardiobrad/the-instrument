@@ -255,7 +255,7 @@ def cmd_bench(args):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="instrument.py", description="The Instrument CLI v0.1 - honest joule measurement for verified work")
+    ap = argparse.ArgumentParser(prog="instrument.py", description="The Instrument CLI v0.1 - run workloads, verify results and record time and optional energy readings")
     sub = ap.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("probe-meters", help="show which meters this machine can read")
