@@ -20,6 +20,8 @@ The GRIMOIRE benchmark runs the same 900 cases twice. The first pass simulates e
 
 The filter skipped **164 simulations** on this dataset. The [automated replay](.github/workflows/ci.yml) uses no meter. Whether skipping those simulations saves energy remains an open question. The replay does not test the AR-01 analogue board.
 
+The [Windows trial](benchmarks/windows-celeron-2026-12-31.md) records one run on a Celeron N4120, including the test environment, timings and limitations. See the [roadmap](ROADMAP.md) for planned checks.
+
 ## Which version should I use?
 
 - **Main** contains the v0.1 measurement code. Start here to run a workload or reproduce the benchmark. Delayed smart-plug replies can bias the energy estimate without triggering a warning in this version.
